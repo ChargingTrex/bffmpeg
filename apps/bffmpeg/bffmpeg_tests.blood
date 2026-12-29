@@ -36,3 +36,39 @@ test "image transcode and -vf filters work end-to-end" {
         assert p.contains("dimensions: 8x4")
     }
 }
+
+test "-y flag, brightness/boxblur filters, and probe --json work" {
+    provide { std.sys.MemFs } {
+        assert run_cli("tone --freq 440 --duration 0.1 --rate 8000 --channels 1 -o /t.wav").starts_with("wrote /t.wav")
+        let wj_text = run_cli("probe --json /t.wav")
+        let wj = std.json.Value.parse(wj_text)?
+        assert wj_text.contains("\"format\": \"wav\"")
+        assert wj_text.contains("\"sample_rate\": 8000")
+        assert wj_text.contains("\"channels\": 1")
+        assert wj_text.contains("\"duration_ms\": 100")
+        assert wj is .Object { .. }
+
+        assert run_cli("-y -i /t.wav -o /t2.mp4").starts_with("wrote /t2.mp4")
+        let mj_text = run_cli("probe /t2.mp4 --json")
+        let mj = std.json.Value.parse(mj_text)?
+        assert mj_text.contains("\"format\": \"iso_bmff\"")
+        assert mj_text.contains("\"codec\": \"sowt\"")
+        assert mj is .Object { .. }
+
+        let f = media.Frame.solid(8u32, 8u32, 100u8, 120u8, 140u8, 255u8)?
+        let png = f.encode(.Png)?
+        std.sys.Fs.write_atomic("/img.png", png.view_of())?
+        assert run_cli("-y -i /img.png -vf brightness=20,boxblur=1 -o /img2.png").starts_with("wrote /img2.png")
+        let ij_text = run_cli("probe --json /img2.png")
+        let ij = std.json.Value.parse(ij_text)?
+        assert ij_text.contains("\"format\": \"image\"")
+        assert ij_text.contains("\"width\": 8")
+        assert ij_text.contains("\"height\": 8")
+        assert ij is .Object { .. }
+        let out_bytes = std.sys.Fs.read_regular_bounded("/img2.png", 1_000_000)?
+        let out_frame = media.Frame.decode(out_bytes.view_of())?
+        assert out_frame.pixels[0] == 120u8
+        assert out_frame.pixels[1] == 140u8
+        assert out_frame.pixels[2] == 160u8
+    }
+}

@@ -216,6 +216,14 @@ pub fn decode_wav(data: [u8]) -> AudioBuffer fails { Error } {
             let signed: i32 = if (raw & 0x800000u32) != 0u32 { raw.to_i32() - 16777216 } else { raw.to_i32() }
             samples.push(signed.to_f32() / 8388608.0f32)
         }
+    } else if audio_format == 3u16 && bits_per_sample == 32u16 {
+        let count = data_len / 4
+        samples = Vec.with_capacity(count)
+        for i in 0..count {
+            let at = data_start + i * 4
+            let raw = read_u32_le(data, at)?
+            samples.push(std.f32.from_bits(raw))
+        }
     } else {
         fail .Unsupported { feature: "WAV format $audio_format / $bits_per_sample-bit" }
     }
@@ -253,6 +261,36 @@ pub fn encode_wav_pcm16(buf: AudioBuffer) -> Vec<u8> {
         let scaled = (clamped * 32767.0f32).to_i32()
         let bits = (scaled & 0xffff).to_u16()
         push_u16_le(mut out, bits)
+    }
+    out
+}
+
+/// Encodes an `AudioBuffer` as 32-bit IEEE float little-endian WAV (`audio_format = 3`).
+pub fn encode_wav_f32(buf: AudioBuffer) -> Vec<u8> {
+    let data_bytes = (buf.samples.len() * 4).to_u32()
+    let byte_rate = buf.sample_rate * buf.channels.to_u32() * 4u32
+    let block_align = (buf.channels.to_u32() * 4u32).to_u16()
+
+    let out: Vec<u8> = Vec.with_capacity(44 + buf.samples.len() * 4)
+    push_fourcc(mut out, "RIFF")
+    push_u32_le(mut out, 36u32 + data_bytes)
+    push_fourcc(mut out, "WAVE")
+
+    // fmt chunk
+    push_fourcc(mut out, "fmt ")
+    push_u32_le(mut out, 16u32)
+    push_u16_le(mut out, 3u16) // IEEE float
+    push_u16_le(mut out, buf.channels)
+    push_u32_le(mut out, buf.sample_rate)
+    push_u32_le(mut out, byte_rate)
+    push_u16_le(mut out, block_align)
+    push_u16_le(mut out, 32u16)
+
+    // data chunk
+    push_fourcc(mut out, "data")
+    push_u32_le(mut out, data_bytes)
+    for i in 0..buf.samples.len() {
+        push_u32_le(mut out, buf.samples[i].to_bits())
     }
     out
 }

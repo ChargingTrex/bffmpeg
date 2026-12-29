@@ -192,3 +192,121 @@ pub fn vf_invert(f: Frame) -> Frame {
     }
     Frame { width: f.width, height: f.height, pixels: out }
 }
+
+/// Adjusts RGB brightness by `delta`, clamping to 0..255 while preserving alpha (`-vf brightness=DELTA`).
+pub fn vf_brightness(f: Frame, delta: i32) -> Frame {
+    let out: Vec<u8> = Vec.with_capacity(f.pixels.len())
+    let at: u64 = 0
+    while at < f.pixels.len() {
+        for c in 0..3u64 {
+            let v = f.pixels[at + c].to_i32() + delta
+            let clamped = if v < 0 { 0 } else if v > 255 { 255 } else { v }
+            out.push(clamped.to_u8())
+        }
+        out.push(f.pixels[at + 3])
+        at += 4
+    }
+    Frame { width: f.width, height: f.height, pixels: out }
+}
+
+/// Applies a separable two-pass box blur with the given pixel `radius` (`-vf boxblur=R`).
+pub fn vf_box_blur(f: Frame, radius: u32) -> Frame {
+    if radius == 0u32 || f.width == 0u32 || f.height == 0u32 {
+        return Frame { width: f.width, height: f.height, pixels: f.pixels.clone() }
+    }
+    let w = f.width.to_u64()
+    let h = f.height.to_u64()
+    let r = radius.to_u64()
+    let len = f.pixels.len()
+    let tmp: Vec<u8> = Vec.filled(len, 0u8)
+
+    // Horizontal sliding-window pass: f -> tmp
+    let init_x_hi = if r < w { r } else { w - 1 }
+    for y in 0..h {
+        let row_off = y * w * 4
+        let sr: u64 = 0
+        let sg: u64 = 0
+        let sb: u64 = 0
+        let sa: u64 = 0
+        let count: u64 = init_x_hi + 1
+        for kx in 0..count {
+            let at = row_off + kx * 4
+            sr += f.pixels[at].to_u64()
+            sg += f.pixels[at + 1].to_u64()
+            sb += f.pixels[at + 2].to_u64()
+            sa += f.pixels[at + 3].to_u64()
+        }
+        for x in 0..w {
+            let dst = row_off + x * 4
+            let half = count / 2
+            tmp[dst] = ((sr + half) / count).to_u8()
+            tmp[dst + 1] = ((sg + half) / count).to_u8()
+            tmp[dst + 2] = ((sb + half) / count).to_u8()
+            tmp[dst + 3] = ((sa + half) / count).to_u8()
+            let next_hi = x + r + 1
+            if next_hi < w {
+                let at = row_off + next_hi * 4
+                sr += f.pixels[at].to_u64()
+                sg += f.pixels[at + 1].to_u64()
+                sb += f.pixels[at + 2].to_u64()
+                sa += f.pixels[at + 3].to_u64()
+                count += 1
+            }
+            if x >= r {
+                let at = row_off + (x - r) * 4
+                sr -= f.pixels[at].to_u64()
+                sg -= f.pixels[at + 1].to_u64()
+                sb -= f.pixels[at + 2].to_u64()
+                sa -= f.pixels[at + 3].to_u64()
+                count -= 1
+            }
+        }
+    }
+
+    // Vertical sliding-window pass: tmp -> out
+    let out: Vec<u8> = Vec.filled(len, 0u8)
+    let stride = w * 4
+    let init_y_hi = if r < h { r } else { h - 1 }
+    for x in 0..w {
+        let col_off = x * 4
+        let sr: u64 = 0
+        let sg: u64 = 0
+        let sb: u64 = 0
+        let sa: u64 = 0
+        let count: u64 = init_y_hi + 1
+        for ky in 0..count {
+            let at = ky * stride + col_off
+            sr += tmp[at].to_u64()
+            sg += tmp[at + 1].to_u64()
+            sb += tmp[at + 2].to_u64()
+            sa += tmp[at + 3].to_u64()
+        }
+        for y in 0..h {
+            let dst = y * stride + col_off
+            let half = count / 2
+            out[dst] = ((sr + half) / count).to_u8()
+            out[dst + 1] = ((sg + half) / count).to_u8()
+            out[dst + 2] = ((sb + half) / count).to_u8()
+            out[dst + 3] = ((sa + half) / count).to_u8()
+            let next_hi = y + r + 1
+            if next_hi < h {
+                let at = next_hi * stride + col_off
+                sr += tmp[at].to_u64()
+                sg += tmp[at + 1].to_u64()
+                sb += tmp[at + 2].to_u64()
+                sa += tmp[at + 3].to_u64()
+                count += 1
+            }
+            if y >= r {
+                let at = (y - r) * stride + col_off
+                sr -= tmp[at].to_u64()
+                sg -= tmp[at + 1].to_u64()
+                sb -= tmp[at + 2].to_u64()
+                sa -= tmp[at + 3].to_u64()
+                count -= 1
+            }
+        }
+    }
+
+    Frame { width: f.width, height: f.height, pixels: out }
+}

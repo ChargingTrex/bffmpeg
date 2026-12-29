@@ -6,13 +6,14 @@ priv const MAX_FILE_BYTES: u64 = 1_000_000_000
 priv const HELP: str = r#"bffmpeg — pure-Blood media toolkit (zero FFI).
 
 Commands:
-  bffmpeg probe FILE
+  bffmpeg probe [--json] FILE
   bffmpeg tone [--freq HZ] [--duration SEC] [--rate HZ] [--channels N] -o OUT.wav
   bffmpeg -i IN [OPTIONS] -o OUT
 
 Transcode / Filter Options:
   -i PATH           input file (.wav, .mp4/.mov, .png/.jpg/.webp/.bmp/.tif/.gif/.qoi/.ppm)
   -o PATH           output file (.wav, .mp4/.mov, .png/.jpg/.webp/.bmp/.tif)
+  -y                overwrite output file without prompting (always overwrites)
   -ss SEC           start offset in seconds (audio)
   -t SEC            duration in seconds (audio)
   -ar HZ            output audio sample rate (e.g. 44100, 16000)
@@ -20,7 +21,8 @@ Transcode / Filter Options:
   -af FILTERS       comma-separated audio filters:
                       volume=DB, normalize=DB, fade=IN:OUT, reverse
   -vf FILTERS       comma-separated video/image filters:
-                      scale=WxH, crop=W:H:X:Y, hflip, vflip, rotate90, grayscale, invert
+                      scale=WxH, crop=W:H:X:Y, hflip, vflip, rotate90, grayscale, invert,
+                      brightness=DELTA, boxblur=R
   -q N              JPEG quality 1..100 (default 90)
   -h, --help        show this help
 "#
@@ -32,6 +34,8 @@ priv struct Job {
     priv input: Option<str> = .None
     priv output: Option<str> = .None
     priv probe_path: Option<str> = .None
+    priv probe_json: bool = false
+    priv overwrite: bool = false
     priv ss: f64 = 0.0
     priv duration: Option<f64> = .None
     priv ar: Option<u32> = .None
@@ -91,6 +95,17 @@ priv fn parse_u32_or_fail(name: str, text: str) -> u32 fails { Failure } {
     v.to_u32()
 }
 
+priv fn parse_i32_or_fail(name: str, text: str) -> i32 fails { Failure } {
+    let v = std.num.parse_i64(text) catch {
+        std.Malformed { .. } => fail Failure { message: "$name must be an integer, not \"$text\"" }
+        std.Overflow { .. } => fail Failure { message: "$name is out of range: \"$text\"" }
+    }
+    if v < -2_147_483_648 || v > 2_147_483_647 {
+        fail Failure { message: "$name is out of range: \"$text\"" }
+    }
+    v.to_i32()
+}
+
 priv fn parse_args(args: Vec<str>) -> Job fails { Failure } {
     let job = Job {}
     if args.len() == 0 {
@@ -103,9 +118,20 @@ priv fn parse_args(args: Vec<str>) -> Job fails { Failure } {
         return job
     }
     if args[0] == "probe" {
-        if args.len() < 2 { fail Failure { message: "usage: bffmpeg probe FILE" } }
         job.command = "probe"
-        job.probe_path = .Some(args[1].clone())
+        let p_idx: u64 = 1
+        while p_idx < args.len() {
+            let tok = args[p_idx]
+            p_idx += 1
+            if tok == "--json" {
+                job.probe_json = true
+            } else if job.probe_path is .None && !tok.starts_with("-") {
+                job.probe_path = .Some(tok.clone())
+            } else {
+                fail Failure { message: "usage: bffmpeg probe [--json] FILE" }
+            }
+        }
+        if job.probe_path is .None { fail Failure { message: "usage: bffmpeg probe [--json] FILE" } }
         return job
     }
     if args[0] == "tone" {
@@ -118,6 +144,7 @@ priv fn parse_args(args: Vec<str>) -> Job fails { Failure } {
         i += 1
         match a {
             "-h" | "--help" => { job.command = "help"; return job }
+            "-y" => { job.overwrite = true }
             "-i" | "-o" | "-ss" | "-t" | "-ar" | "-ac" | "-af" | "-vf" | "-q"
             | "--freq" | "--duration" | "--rate" | "--channels" => {
                 if i >= args.len() { fail Failure { message: "$a requires a value" } }
@@ -163,18 +190,59 @@ priv fn write_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { Failure 
     }
 }
 
-priv fn probe_file(path: str) -> str needs { std.sys.Fs } fails { Failure } {
+priv fn new_json_obj() -> std.json.ObjectBuilder {
+    std.json.ObjectBuilder { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
+}
+
+priv fn probe_file(path: str, as_json: bool) -> str needs { std.sys.Fs } fails { Failure } {
     let bytes = read_file(path)?
     let ext = ext_lower(path)
     if ext == "wav" {
         let info = media.probe_wav(bytes.view_of()) catch {
             e => fail Failure { message: "$path: ${e.message()}" }
         }
-        return "format: WAV (PCM)\nrate: ${info.sample_rate} Hz\nchannels: ${info.channels}\nbits: ${info.bits_per_sample}\nframes: ${info.frame_count}\nduration_ms: ${info.duration_ms}\n"
+        let codec_name = if info.audio_format == 3u16 { "pcm_f32le" } else { "pcm" }
+        if as_json {
+            let obj = new_json_obj()
+            obj.push("format", .Str("wav"))
+            obj.push("codec", .Str(codec_name))
+            obj.push("audio_format", std.json.Value.from_u64(info.audio_format.to_u64()))
+            obj.push("sample_rate", std.json.Value.from_u64(info.sample_rate.to_u64()))
+            obj.push("channels", std.json.Value.from_u64(info.channels.to_u64()))
+            obj.push("bits_per_sample", std.json.Value.from_u64(info.bits_per_sample.to_u64()))
+            obj.push("frame_count", std.json.Value.from_u64(info.frame_count))
+            obj.push("duration_ms", std.json.Value.from_u64(info.duration_ms))
+            let text = std.json.encode_pretty(obj.finish())
+            text.push("\n")
+            return text
+        }
+        let label = if info.audio_format == 3u16 { "WAV (IEEE float)" } else { "WAV (PCM)" }
+        return "format: $label\nrate: ${info.sample_rate} Hz\nchannels: ${info.channels}\nbits: ${info.bits_per_sample}\nframes: ${info.frame_count}\nduration_ms: ${info.duration_ms}\n"
     }
     if ext == "mp4" || ext == "mov" || ext == "m4a" {
         let info = media.probe_mp4(bytes.view_of()) catch {
             e => fail Failure { message: "$path: ${e.message()}" }
+        }
+        if as_json {
+            let tracks_buf = std.buf.new<std.json.Value>()
+            for idx in 0..info.tracks.len() {
+                let t = info.tracks[idx]
+                let tobj = new_json_obj()
+                tobj.push("index", std.json.Value.from_u64(idx))
+                tobj.push("handler", .Str(t.handler.clone()))
+                tobj.push("codec", .Str(t.codec.clone()))
+                tobj.push("sample_count", std.json.Value.from_u64(t.sample_count.to_u64()))
+                tracks_buf.push(tobj.finish())
+            }
+            let obj = new_json_obj()
+            obj.push("format", .Str("iso_bmff"))
+            obj.push("major_brand", .Str(info.major_brand.clone()))
+            obj.push("timescale", std.json.Value.from_u64(info.timescale.to_u64()))
+            obj.push("duration_ms", std.json.Value.from_u64(info.duration_ms))
+            obj.push("tracks", .List(tracks_buf))
+            let text = std.json.encode_pretty(obj.finish())
+            text.push("\n")
+            return text
         }
         let out = std.bytes.Bytes.new()
         out.push_str("format: ISO BMFF (${info.major_brand})\ntimescale: ${info.timescale}\nduration_ms: ${info.duration_ms}\ntracks: ${info.tracks.len()}\n")
@@ -187,7 +255,19 @@ priv fn probe_file(path: str) -> str needs { std.sys.Fs } fails { Failure } {
     let f = media.Frame.decode(bytes.view_of()) catch {
         e => fail Failure { message: "$path: ${e.message()}" }
     }
-    "format: image ($ext)\ndimensions: ${f.width}x${f.height}\npixels: ${f.width.to_u64() * f.height.to_u64()}\n"
+    let total_px = f.width.to_u64() * f.height.to_u64()
+    if as_json {
+        let obj = new_json_obj()
+        obj.push("format", .Str("image"))
+        obj.push("extension", .Str(ext))
+        obj.push("width", std.json.Value.from_u64(f.width.to_u64()))
+        obj.push("height", std.json.Value.from_u64(f.height.to_u64()))
+        obj.push("pixels", std.json.Value.from_u64(total_px))
+        let text = std.json.encode_pretty(obj.finish())
+        text.push("\n")
+        return text
+    }
+    "format: image ($ext)\ndimensions: ${f.width}x${f.height}\npixels: $total_px\n"
 }
 
 priv fn apply_af(buf: media.AudioBuffer, chain: str) -> media.AudioBuffer fails { Failure } {
@@ -255,6 +335,12 @@ priv fn apply_vf(frame: media.Frame, chain: str) -> media.Frame fails { Failure 
             let x = parse_u32_or_fail("crop x", parts[2])?
             let y = parse_u32_or_fail("crop y", parts[3])?
             cur = media.vf_crop(cur, x, y, w, h) catch { e => fail Failure { message: e.message() } }
+        } else if item.starts_with("brightness=") {
+            let delta = parse_i32_or_fail("brightness", item[11..].clone())?
+            cur = media.vf_brightness(cur, delta)
+        } else if item.starts_with("boxblur=") {
+            let radius = parse_u32_or_fail("boxblur", item[8..].clone())?
+            cur = media.vf_box_blur(cur, radius)
         } else {
             fail Failure { message: "unknown video filter \"$item\"" }
         }
@@ -266,7 +352,7 @@ priv fn execute(job: Job) -> str needs { std.sys.Fs } fails { Failure } {
     if job.command == "help" { return HELP.clone() }
     if job.command == "probe" {
         let .Some(p) = job.probe_path else { fail Failure { message: "probe requires a file path" } }
-        return probe_file(p)?
+        return probe_file(p, job.probe_json)?
     }
     if job.command == "tone" {
         let .Some(out_path) = job.output else { fail Failure { message: "tone requires -o OUT.wav" } }

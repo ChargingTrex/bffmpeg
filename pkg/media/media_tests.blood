@@ -62,3 +62,58 @@ test "mp4 pcm mux and probe round-trip" {
     assert info.tracks[0].codec == "sowt"
     assert info.tracks[0].sample_count == 2000u32
 }
+
+test "wav f32 encode, probe, and decode round-trip" {
+    let tone = AudioBuffer.sine(440.0, 0.1, 8000u32, 2u16)?
+    let f32_bytes = encode_wav_f32(tone)
+    let info = probe_wav(f32_bytes.view_of())?
+    assert info.audio_format == 3u16
+    assert info.bits_per_sample == 32u16
+    assert info.sample_rate == 8000u32
+    assert info.channels == 2u16
+    assert info.frame_count == 800
+    assert info.duration_ms == 100
+
+    let decoded = decode_wav(f32_bytes.view_of())?
+    assert decoded.frame_count() == 800
+    assert decoded.samples[0].to_bits() == tone.samples[0].to_bits()
+    assert decoded.samples[10].to_bits() == tone.samples[10].to_bits()
+    assert decoded.samples[decoded.samples.len() - 1].to_bits() == tone.samples[tone.samples.len() - 1].to_bits()
+}
+
+test "vf_brightness clamps RGB and preserves alpha" {
+    let f = Frame.solid(2u32, 2u32, 10u8, 120u8, 250u8, 180u8)?
+    let brighter = vf_brightness(f, 30)
+    assert brighter.pixels[0] == 40u8
+    assert brighter.pixels[1] == 150u8
+    assert brighter.pixels[2] == 255u8
+    assert brighter.pixels[3] == 180u8
+
+    let darker = vf_brightness(f, -50)
+    assert darker.pixels[0] == 0u8
+    assert darker.pixels[1] == 70u8
+    assert darker.pixels[2] == 200u8
+    assert darker.pixels[3] == 180u8
+}
+
+test "vf_box_blur radius 0 is identity and radius 1 averages neighbors" {
+    // 3x3 image with a single bright white pixel in the center (255), rest 0
+    let px: Vec<u8> = Vec.filled(3 * 3 * 4, 0u8)
+    for i in 0..9u64 { px[i * 4 + 3] = 255u8 }
+    let c = (1u64 * 3 + 1) * 4
+    px[c] = 255u8
+    px[c + 1] = 255u8
+    px[c + 2] = 255u8
+    let f = Frame { width: 3u32, height: 3u32, pixels: px }
+
+    let same = vf_box_blur(f, 0u32)
+    assert same.pixels[c] == 255u8 && same.pixels[0] == 0u8
+
+    let blurred = vf_box_blur(f, 1u32)
+    assert blurred.width == 3u32 && blurred.height == 3u32
+    // Center average over 3x3 = round(255 / 9) = 28
+    assert blurred.pixels[c] == 28u8
+    // Corner (0,0) averages 2x2 window: h-pass gives 0 on row 0, 128 on (1,0); v-pass averages 2 rows -> 64
+    assert blurred.pixels[0] == 64u8
+    assert blurred.pixels[3] == 255u8
+}
