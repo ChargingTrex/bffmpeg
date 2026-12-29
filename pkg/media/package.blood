@@ -1,0 +1,7 @@
+/// `media`: pure-Blood media engine (WAV/PCM, ISO BMFF/MP4, image frames, audio & video filters). Zero FFI.
+Package {
+    name: "media"
+    version: "0.1.0"
+    caps: []
+    deps: [Dep { name: "image", source: .Blood }]
+}

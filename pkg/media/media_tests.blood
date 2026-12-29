@@ -1,0 +1,64 @@
+namespace media
+
+test "wav sine encode, probe, decode, and audio filters" {
+    let tone = AudioBuffer.sine(440.0, 0.5, 16000u32, 2u16)?
+    assert tone.frame_count() == 8000
+    assert tone.duration_ms() == 500
+
+    let wav_bytes = encode_wav_pcm16(tone)
+    let info = probe_wav(wav_bytes.view_of())?
+    assert info.sample_rate == 16000u32
+    assert info.channels == 2u16
+    assert info.bits_per_sample == 16u16
+    assert info.duration_ms == 500
+
+    let decoded = decode_wav(wav_bytes.view_of())?
+    assert decoded.frame_count() == 8000
+
+    let trimmed = filter_trim(decoded, 0.1, .Some(0.2))
+    assert trimmed.frame_count() == 3200
+
+    let mono = filter_channels(trimmed, 1u16)?
+    assert mono.channels == 1u16
+    assert mono.frame_count() == 3200
+
+    let resampled = filter_resample(mono, 8000u32)?
+    assert resampled.sample_rate == 8000u32
+    assert resampled.frame_count() == 1600
+
+    let normalized = filter_normalize(filter_volume_db(resampled, -12.0), -1.0)
+    assert normalized.frame_count() == 1600
+}
+
+test "frame encode, decode, scale, crop, flip, and grayscale" {
+    let f = Frame.solid(16u32, 8u32, 100u8, 150u8, 200u8, 255u8)?
+    let png = f.encode(.Png)?
+    let dec = Frame.decode(png.view_of())?
+    assert dec.width == 16u32
+    assert dec.height == 8u32
+
+    let scaled = vf_scale(dec, 8u32, 4u32)?
+    assert scaled.width == 8u32 && scaled.height == 4u32
+
+    let cropped = vf_crop(scaled, 1u32, 1u32, 4u32, 2u32)?
+    assert cropped.width == 4u32 && cropped.height == 2u32
+
+    let rot = vf_rotate90(cropped)
+    assert rot.width == 2u32 && rot.height == 4u32
+
+    let gray = vf_grayscale(vf_hflip(vf_vflip(rot)))
+    assert gray.pixels[0] == gray.pixels[1] && gray.pixels[1] == gray.pixels[2]
+}
+
+test "mp4 pcm mux and probe round-trip" {
+    let tone = AudioBuffer.sine(440.0, 0.25, 8000u32, 1u16)?
+    let mp4_bytes = mux_mp4_pcm(tone)
+    let info = probe_mp4(mp4_bytes.view_of())?
+    assert info.major_brand == "qt  "
+    assert info.timescale == 8000u32
+    assert info.duration_ms == 250
+    assert info.tracks.len() == 1
+    assert info.tracks[0].handler == "soun"
+    assert info.tracks[0].codec == "sowt"
+    assert info.tracks[0].sample_count == 2000u32
+}

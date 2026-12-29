@@ -1,0 +1,194 @@
+/// Pure-Blood image/video frame pipeline and `-vf` filters over `pkg/image`.
+namespace media
+
+priv const MAX_FRAME_PIXELS: u64 = 32_000_000
+
+pub struct Frame {
+    pub width: u32
+    pub height: u32
+    pub pixels: Vec<u8> // RGBA8, width * height * 4 bytes
+}
+
+@derive(Copy, Eq, Show)
+pub enum ImageFormat { Png, Jpeg { quality: u32 }, Webp, Bmp, Tiff }
+
+pub fn Frame.solid(width: u32, height: u32, r: u8, g: u8, b: u8, a: u8) -> Frame fails { Error } {
+    let count = width.to_u64() * height.to_u64()
+    if width == 0u32 || height == 0u32 || count > MAX_FRAME_PIXELS {
+        fail .BadValue { name: "dimensions", reason: "must be 1..$MAX_FRAME_PIXELS total pixels" }
+    }
+    let px: Vec<u8> = Vec.with_capacity(count * 4)
+    for _ in 0..count {
+        px.push(r)
+        px.push(g)
+        px.push(b)
+        px.push(a)
+    }
+    Frame { width: width, height: height, pixels: px }
+}
+
+/// Decodes PNG, JPEG, WebP, GIF, BMP, TIFF, TGA, QOI, or PPM into an RGBA8 `Frame`.
+pub fn Frame.decode(bytes: [u8]) -> Frame fails { Error } {
+    let pic = image.decode(bytes, image.Caps { max_pixels: MAX_FRAME_PIXELS }) catch {
+        image.Error.Malformed => fail .BadFormat { format: "image", reason: "malformed or unrecognized image" }
+        image.Error.Unsupported => fail .Unsupported { feature: "image format" }
+        image.Error.PixelLimit { w, h } => fail .BadValue { name: "dimensions", reason: "$w x $h exceeds pixel limit" }
+    }
+    Frame { width: pic.w, height: pic.h, pixels: move pic.pixels }
+}
+
+/// Encodes an RGBA8 `Frame` to PNG, JPEG, WebP, BMP, or TIFF.
+pub fn Frame.encode(f: Frame, format: ImageFormat) -> Vec<u8> fails { Error } {
+    let pic = image.Image { w: f.width, h: f.height, pixels: f.pixels.clone() }
+    try {
+        match format {
+            .Png => image.png_encode(pic)?
+            .Webp => image.webp_encode(pic)?
+            .Bmp => image.bmp_encode(pic)?
+            .Tiff => image.tiff_encode(pic)?
+            .Jpeg(q) => image.jpeg_encode(image.flatten_rgba(pic, 0xffffffu32)?, q)?
+        }
+    } catch {
+        e => fail .BadFormat { format: "image", reason: "encode failed: $e" }
+    }
+}
+
+/// Scales a frame to `new_w` x `new_h` using bilinear interpolation (`-vf scale=WxH`).
+pub fn vf_scale(f: Frame, new_w: u32, new_h: u32) -> Frame fails { Error } {
+    let count = new_w.to_u64() * new_h.to_u64()
+    if new_w == 0u32 || new_h == 0u32 || count > MAX_FRAME_PIXELS {
+        fail .BadValue { name: "scale", reason: "invalid target size ${new_w}x${new_h}" }
+    }
+    let out: Vec<u8> = Vec.filled(count * 4, 0u8)
+    let sw = f.width.to_u64()
+    let sh = f.height.to_u64()
+    let dw = new_w.to_u64()
+    let dh = new_h.to_u64()
+
+    for y in 0..dh {
+        let sy = ((y.to_f64() + 0.5) * sh.to_f64() / dh.to_f64()) - 0.5
+        let sy_clamped = if sy < 0.0 { 0.0 } else if sy > (sh - 1).to_f64() { (sh - 1).to_f64() } else { sy }
+        let y0 = sy_clamped.to_u64()
+        let y1 = if y0 + 1 < sh { y0 + 1 } else { sh - 1 }
+        let fy = sy_clamped - y0.to_f64()
+
+        for x in 0..dw {
+            let sx = ((x.to_f64() + 0.5) * sw.to_f64() / dw.to_f64()) - 0.5
+            let sx_clamped = if sx < 0.0 { 0.0 } else if sx > (sw - 1).to_f64() { (sw - 1).to_f64() } else { sx }
+            let x0 = sx_clamped.to_u64()
+            let x1 = if x0 + 1 < sw { x0 + 1 } else { sw - 1 }
+            let fx = sx_clamped - x0.to_f64()
+
+            let i00 = (y0 * sw + x0) * 4
+            let i10 = (y0 * sw + x1) * 4
+            let i01 = (y1 * sw + x0) * 4
+            let i11 = (y1 * sw + x1) * 4
+            let dst = (y * dw + x) * 4
+
+            for c in 0..4u64 {
+                let top = f.pixels[i00 + c].to_f64() * (1.0 - fx) + f.pixels[i10 + c].to_f64() * fx
+                let bot = f.pixels[i01 + c].to_f64() * (1.0 - fx) + f.pixels[i11 + c].to_f64() * fx
+                let v = (top * (1.0 - fy) + bot * fy + 0.5).to_i64()
+                let clamped = if v < 0 { 0 } else if v > 255 { 255 } else { v }
+                out[dst + c] = clamped.to_u8()
+            }
+        }
+    }
+    Frame { width: new_w, height: new_h, pixels: out }
+}
+
+/// Crops a rectangle `(x, y, w, h)` out of `f` (`-vf crop=W:H:X:Y`).
+pub fn vf_crop(f: Frame, x: u32, y: u32, w: u32, h: u32) -> Frame fails { Error } {
+    if w == 0u32 || h == 0u32 || x.to_u64() + w.to_u64() > f.width.to_u64() || y.to_u64() + h.to_u64() > f.height.to_u64() {
+        fail .BadValue { name: "crop", reason: "crop ${w}x${h}+${x}+${y} out of bounds for ${f.width}x${f.height}" }
+    }
+    let out: Vec<u8> = Vec.with_capacity(w.to_u64() * h.to_u64() * 4)
+    let sw = f.width.to_u64()
+    for row in 0..h.to_u64() {
+        let src_row = (y.to_u64() + row) * sw + x.to_u64()
+        for col in 0..w.to_u64() {
+            let at = (src_row + col) * 4
+            for c in 0..4u64 { out.push(f.pixels[at + c]) }
+        }
+    }
+    Frame { width: w, height: h, pixels: out }
+}
+
+/// Flips horizontally (`-vf hflip`).
+pub fn vf_hflip(f: Frame) -> Frame {
+    let w = f.width.to_u64()
+    let h = f.height.to_u64()
+    let out: Vec<u8> = Vec.with_capacity(f.pixels.len())
+    for y in 0..h {
+        for x in 0..w {
+            let at = (y * w + (w - 1 - x)) * 4
+            for c in 0..4u64 { out.push(f.pixels[at + c]) }
+        }
+    }
+    Frame { width: f.width, height: f.height, pixels: out }
+}
+
+/// Flips vertically (`-vf vflip`).
+pub fn vf_vflip(f: Frame) -> Frame {
+    let w = f.width.to_u64()
+    let h = f.height.to_u64()
+    let out: Vec<u8> = Vec.with_capacity(f.pixels.len())
+    for y in 0..h {
+        let src_y = h - 1 - y
+        for x in 0..w {
+            let at = (src_y * w + x) * 4
+            for c in 0..4u64 { out.push(f.pixels[at + c]) }
+        }
+    }
+    Frame { width: f.width, height: f.height, pixels: out }
+}
+
+/// Rotates 90 degrees clockwise (`-vf transpose=1`).
+pub fn vf_rotate90(f: Frame) -> Frame {
+    let sw = f.width.to_u64()
+    let sh = f.height.to_u64()
+    let out: Vec<u8> = Vec.filled(f.pixels.len(), 0u8)
+    for y in 0..sh {
+        for x in 0..sw {
+            let src = (y * sw + x) * 4
+            let dx = sh - 1 - y
+            let dy = x
+            let dst = (dy * sh + dx) * 4
+            for c in 0..4u64 { out[dst + c] = f.pixels[src + c] }
+        }
+    }
+    Frame { width: f.height, height: f.width, pixels: out }
+}
+
+/// Converts to Rec.709 luminance grayscale (`-vf format=gray`).
+pub fn vf_grayscale(f: Frame) -> Frame {
+    let out: Vec<u8> = Vec.with_capacity(f.pixels.len())
+    let at: u64 = 0
+    while at < f.pixels.len() {
+        let r = f.pixels[at].to_u32()
+        let g = f.pixels[at + 1].to_u32()
+        let b = f.pixels[at + 2].to_u32()
+        let a = f.pixels[at + 3]
+        let luma = ((r * 2126u32 + g * 7152u32 + b * 722u32 + 5000u32) / 10000u32).to_u8()
+        out.push(luma)
+        out.push(luma)
+        out.push(luma)
+        out.push(a)
+        at += 4
+    }
+    Frame { width: f.width, height: f.height, pixels: out }
+}
+
+/// Inverts RGB channels while preserving alpha (`-vf negate`).
+pub fn vf_invert(f: Frame) -> Frame {
+    let out: Vec<u8> = Vec.with_capacity(f.pixels.len())
+    let at: u64 = 0
+    while at < f.pixels.len() {
+        out.push(255u8 - f.pixels[at])
+        out.push(255u8 - f.pixels[at + 1])
+        out.push(255u8 - f.pixels[at + 2])
+        out.push(f.pixels[at + 3])
+        at += 4
+    }
+    Frame { width: f.width, height: f.height, pixels: out }
+}

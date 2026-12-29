@@ -1,0 +1,258 @@
+/// Pure-Blood RIFF/WAVE demuxer, muxer, probe, and test-tone synthesizer.
+namespace media
+
+/// Interleaved normalized floating-point audio samples (-1.0 .. 1.0).
+pub struct AudioBuffer {
+    pub sample_rate: u32
+    pub channels: u16
+    pub samples: Vec<f32>
+}
+
+@derive(Copy, Eq, Show)
+pub struct WavInfo {
+    pub sample_rate: u32
+    pub channels: u16
+    pub bits_per_sample: u16
+    pub audio_format: u16
+    pub frame_count: u64
+    pub duration_ms: u64
+}
+
+pub fn AudioBuffer.frame_count(b: AudioBuffer) -> u64 {
+    if b.channels == 0u16 { return 0 }
+    b.samples.len() / b.channels.to_u64()
+}
+
+pub fn AudioBuffer.duration_ms(b: AudioBuffer) -> u64 {
+    if b.sample_rate == 0u32 { return 0 }
+    (b.frame_count() * 1000) / b.sample_rate.to_u64()
+}
+
+/// Generates a deterministic sine-wave tone (useful for testing and `-f lavfi` style generation).
+pub fn AudioBuffer.sine(freq_hz: f64, duration_sec: f64, sample_rate: u32, channels: u16) -> AudioBuffer fails { Error } {
+    if sample_rate == 0u32 || sample_rate > 384_000u32 {
+        fail .BadValue { name: "sample_rate", reason: "must be 1..384000" }
+    }
+    if channels == 0u16 || channels > 8u16 {
+        fail .BadValue { name: "channels", reason: "must be 1..8" }
+    }
+    if duration_sec < 0.0 || duration_sec > 3600.0 {
+        fail .BadValue { name: "duration", reason: "must be 0..3600 seconds" }
+    }
+    let frames = (duration_sec * sample_rate.to_f64()).to_u64()
+    let ch = channels.to_u64()
+    let out: Vec<f32> = Vec.with_capacity(frames * ch)
+    let two_pi = 6.283185307179586
+    let sr = sample_rate.to_f64()
+    for i in 0..frames {
+        let phase = two_pi * freq_hz * (i.to_f64() / sr)
+        let s = (std.f64.sin(phase) * 0.5).to_f32()
+        for _ in 0..ch { out.push(s) }
+    }
+    AudioBuffer { sample_rate: sample_rate, channels: channels, samples: out }
+}
+
+priv fn read_u16_le(data: [u8], pos: u64) -> u16 fails { Error } {
+    if pos + 2 > data.len() { fail .UnexpectedEof }
+    (data[pos].to_u32() | (data[pos + 1].to_u32() << 8u32)).to_u16()
+}
+
+priv fn read_u32_le(data: [u8], pos: u64) -> u32 fails { Error } {
+    if pos + 4 > data.len() { fail .UnexpectedEof }
+    data[pos].to_u32()
+        | (data[pos + 1].to_u32() << 8u32)
+        | (data[pos + 2].to_u32() << 16u32)
+        | (data[pos + 3].to_u32() << 24u32)
+}
+
+priv fn push_u16_le(mut out: Vec<u8>, v: u16) {
+    let x = v.to_u32()
+    out.push((x & 0xffu32).to_u8())
+    out.push(((x >> 8u32) & 0xffu32).to_u8())
+}
+
+priv fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xffu32).to_u8())
+    out.push(((v >> 8u32) & 0xffu32).to_u8())
+    out.push(((v >> 16u32) & 0xffu32).to_u8())
+    out.push(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+priv fn push_fourcc(mut out: Vec<u8>, tag: str) {
+    let b = std.bytes.Bytes.new()
+    b.push_str(tag)
+    let view = b.view_of()
+    for i in 0..4u64 {
+        out.push(if i < view.len() { view[i] } else { 32u8 })
+    }
+}
+
+priv fn match_tag(data: [u8], pos: u64, a: u8, b: u8, c: u8, d: u8) -> bool {
+    if pos + 4 > data.len() { return false }
+    data[pos] == a && data[pos + 1] == b && data[pos + 2] == c && data[pos + 3] == d
+}
+
+/// Probes a RIFF/WAVE byte buffer without decoding all samples.
+pub fn probe_wav(data: [u8]) -> WavInfo fails { Error } {
+    if data.len() < 12 { fail .UnexpectedEof }
+    if !match_tag(data, 0, 'R', 'I', 'F', 'F') || !match_tag(data, 8, 'W', 'A', 'V', 'E') {
+        fail .BadFormat { format: "WAV", reason: "missing RIFF/WAVE header" }
+    }
+
+    let got_fmt = false
+    let audio_format: u16 = 0u16
+    let channels: u16 = 0u16
+    let sample_rate: u32 = 0u32
+    let bits_per_sample: u16 = 0u16
+    let data_bytes: u64 = 0
+
+    let pos: u64 = 12
+    while pos + 8 <= data.len() {
+        let chunk_size = read_u32_le(data, pos + 4)?.to_u64()
+        let body = pos + 8
+        if body + chunk_size > data.len() {
+            fail .BadFormat { format: "WAV", reason: "chunk extends past end of file" }
+        }
+        if match_tag(data, pos, 'f', 'm', 't', ' ') {
+            if chunk_size < 16 { fail .BadFormat { format: "WAV", reason: "fmt chunk too short" } }
+            audio_format = read_u16_le(data, body)?
+            channels = read_u16_le(data, body + 2)?
+            sample_rate = read_u32_le(data, body + 4)?
+            bits_per_sample = read_u16_le(data, body + 14)?
+            got_fmt = true
+        } else if match_tag(data, pos, 'd', 'a', 't', 'a') {
+            data_bytes = chunk_size
+            break
+        }
+        pos = body + chunk_size + (chunk_size & 1)
+    }
+
+    if !got_fmt { fail .BadFormat { format: "WAV", reason: "missing fmt chunk" } }
+    if channels == 0u16 || sample_rate == 0u32 || bits_per_sample == 0u16 {
+        fail .BadFormat { format: "WAV", reason: "zero channel/rate/bit-depth in fmt chunk" }
+    }
+    let bytes_per_frame = channels.to_u64() * (bits_per_sample.to_u64() / 8)
+    let frames = if bytes_per_frame > 0 { data_bytes / bytes_per_frame } else { 0 }
+    let duration_ms = (frames * 1000) / sample_rate.to_u64()
+
+    WavInfo {
+        sample_rate: sample_rate
+        channels: channels
+        bits_per_sample: bits_per_sample
+        audio_format: audio_format
+        frame_count: frames
+        duration_ms: duration_ms
+    }
+}
+
+/// Decodes a RIFF/WAVE file (8/16/24-bit integer PCM or 32-bit float) into an `AudioBuffer`.
+pub fn decode_wav(data: [u8]) -> AudioBuffer fails { Error } {
+    if data.len() < 12 { fail .UnexpectedEof }
+    if !match_tag(data, 0, 'R', 'I', 'F', 'F') || !match_tag(data, 8, 'W', 'A', 'V', 'E') {
+        fail .BadFormat { format: "WAV", reason: "missing RIFF/WAVE header" }
+    }
+
+    let got_fmt = false
+    let audio_format: u16 = 0u16
+    let channels: u16 = 0u16
+    let sample_rate: u32 = 0u32
+    let bits_per_sample: u16 = 0u16
+    let data_start: u64 = 0
+    let data_len: u64 = 0
+    let got_data = false
+
+    let pos: u64 = 12
+    while pos + 8 <= data.len() {
+        let chunk_size = read_u32_le(data, pos + 4)?.to_u64()
+        let body = pos + 8
+        if body + chunk_size > data.len() {
+            fail .BadFormat { format: "WAV", reason: "chunk extends past end of file" }
+        }
+        if match_tag(data, pos, 'f', 'm', 't', ' ') {
+            if chunk_size < 16 { fail .BadFormat { format: "WAV", reason: "fmt chunk too short" } }
+            audio_format = read_u16_le(data, body)?
+            channels = read_u16_le(data, body + 2)?
+            sample_rate = read_u32_le(data, body + 4)?
+            bits_per_sample = read_u16_le(data, body + 14)?
+            got_fmt = true
+        } else if match_tag(data, pos, 'd', 'a', 't', 'a') {
+            data_start = body
+            data_len = chunk_size
+            got_data = true
+            break
+        }
+        pos = body + chunk_size + (chunk_size & 1)
+    }
+
+    if !got_fmt || !got_data {
+        fail .BadFormat { format: "WAV", reason: "missing fmt or data chunk" }
+    }
+
+    let samples: Vec<f32> = []
+    if audio_format == 1u16 && bits_per_sample == 8u16 {
+        let count = data_len
+        samples = Vec.with_capacity(count)
+        for i in 0..count {
+            let v = (data[data_start + i].to_i32() - 128).to_f32() / 128.0f32
+            samples.push(v)
+        }
+    } else if audio_format == 1u16 && bits_per_sample == 16u16 {
+        let count = data_len / 2
+        samples = Vec.with_capacity(count)
+        for i in 0..count {
+            let at = data_start + i * 2
+            let raw = data[at].to_u32() | (data[at + 1].to_u32() << 8u32)
+            let signed: i32 = if (raw & 0x8000u32) != 0u32 { raw.to_i32() - 65536 } else { raw.to_i32() }
+            samples.push(signed.to_f32() / 32768.0f32)
+        }
+    } else if audio_format == 1u16 && bits_per_sample == 24u16 {
+        let count = data_len / 3
+        samples = Vec.with_capacity(count)
+        for i in 0..count {
+            let at = data_start + i * 3
+            let raw = data[at].to_u32()
+                | (data[at + 1].to_u32() << 8u32)
+                | (data[at + 2].to_u32() << 16u32)
+            let signed: i32 = if (raw & 0x800000u32) != 0u32 { raw.to_i32() - 16777216 } else { raw.to_i32() }
+            samples.push(signed.to_f32() / 8388608.0f32)
+        }
+    } else {
+        fail .Unsupported { feature: "WAV format $audio_format / $bits_per_sample-bit" }
+    }
+
+    AudioBuffer { sample_rate: sample_rate, channels: channels, samples: samples }
+}
+
+/// Encodes an `AudioBuffer` as standard 16-bit signed little-endian PCM WAV.
+pub fn encode_wav_pcm16(buf: AudioBuffer) -> Vec<u8> {
+    let data_bytes = (buf.samples.len() * 2).to_u32()
+    let byte_rate = buf.sample_rate * buf.channels.to_u32() * 2u32
+    let block_align = (buf.channels.to_u32() * 2u32).to_u16()
+
+    let out: Vec<u8> = Vec.with_capacity(44 + buf.samples.len() * 2)
+    push_fourcc(mut out, "RIFF")
+    push_u32_le(mut out, 36u32 + data_bytes)
+    push_fourcc(mut out, "WAVE")
+
+    // fmt chunk
+    push_fourcc(mut out, "fmt ")
+    push_u32_le(mut out, 16u32)
+    push_u16_le(mut out, 1u16) // PCM
+    push_u16_le(mut out, buf.channels)
+    push_u32_le(mut out, buf.sample_rate)
+    push_u32_le(mut out, byte_rate)
+    push_u16_le(mut out, block_align)
+    push_u16_le(mut out, 16u16)
+
+    // data chunk
+    push_fourcc(mut out, "data")
+    push_u32_le(mut out, data_bytes)
+    for i in 0..buf.samples.len() {
+        let s = buf.samples[i]
+        let clamped = if s > 1.0f32 { 1.0f32 } else if s < -1.0f32 { -1.0f32 } else { s }
+        let scaled = (clamped * 32767.0f32).to_i32()
+        let bits = (scaled & 0xffff).to_u16()
+        push_u16_le(mut out, bits)
+    }
+    out
+}

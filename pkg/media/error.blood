@@ -1,0 +1,19 @@
+/// Shared error types for the pure-Blood media engine.
+namespace media
+
+@derive(Eq, Show)
+pub enum Error {
+    UnexpectedEof,
+    BadFormat { format: str, reason: str },
+    Unsupported { feature: str },
+    BadValue { name: str, reason: str },
+}
+
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .UnexpectedEof => "unexpected end of media stream"
+        .BadFormat { format, reason } => "invalid $format: $reason"
+        .Unsupported { feature } => "unsupported media feature: $feature"
+        .BadValue { name, reason } => "invalid $name: $reason"
+    }
+}

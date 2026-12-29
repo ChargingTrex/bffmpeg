@@ -1,0 +1,7 @@
+/// `bffmpeg`: pure-Blood FFmpeg-style media CLI (WAV, MP4/MOV, PNG/JPG/WebP/BMP/TIFF + filters).
+Package {
+    name: "bffmpeg"
+    version: "0.1.0"
+    entry: "bffmpeg.main"
+    deps: [Dep { name: "media" }]
+}

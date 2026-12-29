@@ -1,0 +1,365 @@
+/// Pure-Blood ISO BMFF (MP4 / QuickTime MOV) box parser, prober, and PCM-in-MP4 muxer.
+namespace media
+
+@derive(Eq, Show)
+pub struct Mp4Track {
+    pub handler: str      // "vide", "soun", "subt", etc.
+    pub codec: str        // FourCC from stsd, e.g. "avc1", "mp4a", "sowt"
+    pub sample_count: u32
+}
+
+@derive(Eq, Show)
+pub struct Mp4Info {
+    pub major_brand: str
+    pub timescale: u32
+    pub duration_ms: u64
+    pub tracks: Vec<Mp4Track>
+    pub top_boxes: Vec<str>
+}
+
+priv fn read_u32_be(data: [u8], pos: u64) -> u32 fails { Error } {
+    if pos + 4 > data.len() { fail .UnexpectedEof }
+    (data[pos].to_u32() << 24u32)
+        | (data[pos + 1].to_u32() << 16u32)
+        | (data[pos + 2].to_u32() << 8u32)
+        | data[pos + 3].to_u32()
+}
+
+priv fn read_u64_be(data: [u8], pos: u64) -> u64 fails { Error } {
+    let hi = read_u32_be(data, pos)?.to_u64()
+    let lo = read_u32_be(data, pos + 4)?.to_u64()
+    (hi << 32) | lo
+}
+
+priv fn read_fourcc(data: [u8], pos: u64) -> str fails { Error } {
+    if pos + 4 > data.len() { fail .UnexpectedEof }
+    let b = std.bytes.Bytes.with_capacity(4)
+    for i in 0..4u64 { b.push_byte(data[pos + i]) }
+    b.to_str() ?? "????"
+}
+
+priv fn push_u16_be(mut out: Vec<u8>, v: u16) {
+    let x = v.to_u32()
+    out.push(((x >> 8u32) & 0xffu32).to_u8())
+    out.push((x & 0xffu32).to_u8())
+}
+
+priv fn push_u32_be(mut out: Vec<u8>, v: u32) {
+    out.push(((v >> 24u32) & 0xffu32).to_u8())
+    out.push(((v >> 16u32) & 0xffu32).to_u8())
+    out.push(((v >> 8u32) & 0xffu32).to_u8())
+    out.push((v & 0xffu32).to_u8())
+}
+
+priv fn push_tag(mut out: Vec<u8>, tag: str) {
+    let b = std.bytes.Bytes.new()
+    b.push_str(tag)
+    let view = b.view_of()
+    for i in 0..4u64 { out.push(if i < view.len() { view[i] } else { 32u8 }) }
+}
+
+priv fn make_box(tag: str, body: Vec<u8>) -> Vec<u8> {
+    let total = (8 + body.len()).to_u32()
+    let out: Vec<u8> = Vec.with_capacity(8 + body.len())
+    push_u32_be(mut out, total)
+    push_tag(mut out, tag)
+    for i in 0..body.len() { out.push(body[i]) }
+    out
+}
+
+priv fn append_bytes(mut dst: Vec<u8>, src: Vec<u8>) {
+    for i in 0..src.len() { dst.push(src[i]) }
+}
+
+priv struct BoxSpan {
+    priv tag: str
+    priv body_start: u64
+    priv end: u64
+}
+
+priv fn next_box(data: [u8], pos: u64, limit: u64) -> Option<BoxSpan> fails { Error } {
+    if pos + 8 > limit { return .None }
+    let size32 = read_u32_be(data, pos)?.to_u64()
+    let tag = read_fourcc(data, pos + 4)?
+    let header_len: u64 = 8
+    let box_size = size32
+    if size32 == 1 {
+        if pos + 16 > limit { fail .UnexpectedEof }
+        box_size = read_u64_be(data, pos + 8)?
+        header_len = 16
+    } else if size32 == 0 {
+        box_size = limit - pos
+    }
+    if box_size < header_len || pos + box_size > limit {
+        fail .BadFormat { format: "MP4", reason: "box $tag size $box_size out of bounds" }
+    }
+    .Some(BoxSpan { tag: tag, body_start: pos + header_len, end: pos + box_size })
+}
+
+priv fn parse_trak(data: [u8], start: u64, end: u64) -> Mp4Track fails { Error } {
+    let handler = "unkn"
+    let codec = "unkn"
+    let sample_count: u32 = 0u32
+
+    let pos = start
+    while pos < end {
+        let .Some(b) = next_box(data, pos, end)? else { break }
+        if b.tag == "mdia" {
+            let mpos = b.body_start
+            while mpos < b.end {
+                let .Some(mb) = next_box(data, mpos, b.end)? else { break }
+                if mb.tag == "hdlr" && mb.body_start + 12 <= mb.end {
+                    handler = read_fourcc(data, mb.body_start + 8)?
+                } else if mb.tag == "minf" {
+                    let ipos = mb.body_start
+                    while ipos < mb.end {
+                        let .Some(ib) = next_box(data, ipos, mb.end)? else { break }
+                        if ib.tag == "stbl" {
+                            let spos = ib.body_start
+                            while spos < ib.end {
+                                let .Some(sb) = next_box(data, spos, ib.end)? else { break }
+                                if sb.tag == "stsd" && sb.body_start + 16 <= sb.end {
+                                    codec = read_fourcc(data, sb.body_start + 12)?
+                                } else if sb.tag == "stsz" && sb.body_start + 12 <= sb.end {
+                                    sample_count = read_u32_be(data, sb.body_start + 8)?
+                                }
+                                spos = sb.end
+                            }
+                        }
+                        ipos = ib.end
+                    }
+                }
+                mpos = mb.end
+            }
+        }
+        pos = b.end
+    }
+    Mp4Track { handler: handler, codec: codec, sample_count: sample_count }
+}
+
+/// Probes an ISO BMFF (`.mp4`, `.mov`, `.m4a`) file and returns container & track metadata.
+pub fn probe_mp4(data: [u8]) -> Mp4Info fails { Error } {
+    if data.len() < 12 { fail .UnexpectedEof }
+    let major_brand = ""
+    let timescale: u32 = 0u32
+    let duration_ms: u64 = 0
+    let tracks: Vec<Mp4Track> = []
+    let top_boxes: Vec<str> = []
+
+    let pos: u64 = 0
+    while pos < data.len() {
+        let .Some(b) = next_box(data, pos, data.len())? else { break }
+        top_boxes.push(b.tag.clone())
+        if b.tag == "ftyp" && b.body_start + 4 <= b.end {
+            major_brand = read_fourcc(data, b.body_start)?
+        } else if b.tag == "moov" {
+            let mpos = b.body_start
+            while mpos < b.end {
+                let .Some(mb) = next_box(data, mpos, b.end)? else { break }
+                if mb.tag == "mvhd" && mb.body_start + 20 <= mb.end {
+                    let version = data[mb.body_start]
+                    if version == 0u8 {
+                        timescale = read_u32_be(data, mb.body_start + 12)?
+                        let dur = read_u32_be(data, mb.body_start + 16)?.to_u64()
+                        if timescale > 0u32 { duration_ms = (dur * 1000) / timescale.to_u64() }
+                    } else if version == 1u8 && mb.body_start + 32 <= mb.end {
+                        timescale = read_u32_be(data, mb.body_start + 20)?
+                        let dur = read_u64_be(data, mb.body_start + 24)?
+                        if timescale > 0u32 { duration_ms = (dur * 1000) / timescale.to_u64() }
+                    }
+                } else if mb.tag == "trak" {
+                    tracks.push(parse_trak(data, mb.body_start, mb.end)?)
+                }
+                mpos = mb.end
+            }
+        }
+        pos = b.end
+    }
+
+    if major_brand == "" {
+        fail .BadFormat { format: "MP4", reason: "missing ftyp box" }
+    }
+    Mp4Info {
+        major_brand: major_brand
+        timescale: timescale
+        duration_ms: duration_ms
+        tracks: tracks
+        top_boxes: top_boxes
+    }
+}
+
+/// Muxes an `AudioBuffer` into a valid ISO BMFF / QuickTime `.mov`/`.mp4` container
+/// with 16-bit signed little-endian PCM (`sowt`) audio track. Zero FFI.
+pub fn mux_mp4_pcm(buf: AudioBuffer) -> Vec<u8> {
+    let frames = buf.frame_count().to_u32()
+    let sr = buf.sample_rate
+    let ch = buf.channels
+    let sample_size = (ch.to_u32() * 2u32)
+
+    // 1. ftyp box (20 bytes)
+    let ftyp_body: Vec<u8> = []
+    push_tag(mut ftyp_body, "qt  ")
+    push_u32_be(mut ftyp_body, 0u32)
+    push_tag(mut ftyp_body, "qt  ")
+    let ftyp = make_box("ftyp", ftyp_body)
+
+    // 2. mdat payload (16-bit LE PCM samples)
+    let pcm_body: Vec<u8> = Vec.with_capacity(buf.samples.len() * 2)
+    for i in 0..buf.samples.len() {
+        let s = buf.samples[i]
+        let clamped = if s > 1.0f32 { 1.0f32 } else if s < -1.0f32 { -1.0f32 } else { s }
+        let scaled = (clamped * 32767.0f32).to_i32()
+        pcm_body.push((scaled & 0xff).to_u8())
+        pcm_body.push(((scaled >> 8) & 0xff).to_u8())
+    }
+    let mdat_offset = (ftyp.len() + 8).to_u32()
+    let mdat = make_box("mdat", pcm_body)
+
+    // 3. moov -> mvhd + trak
+    let mvhd_body: Vec<u8> = Vec.filled(100, 0u8)
+    // timescale at offset 12, duration at offset 16, rate=1.0 at 20, volume=1.0 at 24, identity matrix, next_track_id=2 at 96
+    mvhd_body[12] = ((sr >> 24u32) & 0xffu32).to_u8()
+    mvhd_body[13] = ((sr >> 16u32) & 0xffu32).to_u8()
+    mvhd_body[14] = ((sr >> 8u32) & 0xffu32).to_u8()
+    mvhd_body[15] = (sr & 0xffu32).to_u8()
+    mvhd_body[16] = ((frames >> 24u32) & 0xffu32).to_u8()
+    mvhd_body[17] = ((frames >> 16u32) & 0xffu32).to_u8()
+    mvhd_body[18] = ((frames >> 8u32) & 0xffu32).to_u8()
+    mvhd_body[19] = (frames & 0xffu32).to_u8()
+    mvhd_body[21] = 1u8 // rate 0x00010000
+    mvhd_body[24] = 1u8 // volume 0x0100
+    mvhd_body[37] = 1u8 // matrix[0] = 0x00010000
+    mvhd_body[53] = 1u8 // matrix[4] = 0x00010000
+    mvhd_body[68] = 0x40u8 // matrix[8] = 0x40000000
+    mvhd_body[99] = 2u8 // next_track_id = 2
+    let mvhd = make_box("mvhd", mvhd_body)
+
+    // tkhd (84 bytes body)
+    let tkhd_body: Vec<u8> = Vec.filled(84, 0u8)
+    tkhd_body[3] = 3u8 // flags: enabled + in_movie
+    tkhd_body[15] = 1u8 // track_id = 1
+    tkhd_body[20] = ((frames >> 24u32) & 0xffu32).to_u8()
+    tkhd_body[21] = ((frames >> 16u32) & 0xffu32).to_u8()
+    tkhd_body[22] = ((frames >> 8u32) & 0xffu32).to_u8()
+    tkhd_body[23] = (frames & 0xffu32).to_u8()
+    tkhd_body[36] = 1u8 // audio volume = 1.0
+    tkhd_body[41] = 1u8
+    tkhd_body[57] = 1u8
+    tkhd_body[72] = 0x40u8
+    let tkhd = make_box("tkhd", tkhd_body)
+
+    // mdhd (24 bytes body)
+    let mdhd_body: Vec<u8> = Vec.filled(24, 0u8)
+    mdhd_body[12] = ((sr >> 24u32) & 0xffu32).to_u8()
+    mdhd_body[13] = ((sr >> 16u32) & 0xffu32).to_u8()
+    mdhd_body[14] = ((sr >> 8u32) & 0xffu32).to_u8()
+    mdhd_body[15] = (sr & 0xffu32).to_u8()
+    mdhd_body[16] = ((frames >> 24u32) & 0xffu32).to_u8()
+    mdhd_body[17] = ((frames >> 16u32) & 0xffu32).to_u8()
+    mdhd_body[18] = ((frames >> 8u32) & 0xffu32).to_u8()
+    mdhd_body[19] = (frames & 0xffu32).to_u8()
+    let mdhd = make_box("mdhd", mdhd_body)
+
+    // hdlr
+    let hdlr_body: Vec<u8> = []
+    push_u32_be(mut hdlr_body, 0u32)
+    push_u32_be(mut hdlr_body, 0u32)
+    push_tag(mut hdlr_body, "soun")
+    push_u32_be(mut hdlr_body, 0u32)
+    push_u32_be(mut hdlr_body, 0u32)
+    push_u32_be(mut hdlr_body, 0u32)
+    hdlr_body.push(0u8)
+    let hdlr = make_box("hdlr", hdlr_body)
+
+    // smhd
+    let smhd = make_box("smhd", Vec.filled(8, 0u8))
+
+    // dinf -> dref -> url
+    let url_box = make_box("url ", [0u8, 0u8, 0u8, 1u8])
+    let dref_body: Vec<u8> = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8]
+    append_bytes(mut dref_body, url_box)
+    let dinf = make_box("dinf", make_box("dref", dref_body))
+
+    // stsd -> sowt audio sample entry
+    let entry_body: Vec<u8> = []
+    for _ in 0..6u64 { entry_body.push(0u8) }
+    push_u16_be(mut entry_body, 1u16) // data_reference_index
+    push_u32_be(mut entry_body, 0u32)
+    push_u32_be(mut entry_body, 0u32)
+    push_u16_be(mut entry_body, ch)
+    push_u16_be(mut entry_body, 16u16) // sample size
+    push_u32_be(mut entry_body, 0u32)
+    push_u32_be(mut entry_body, sr << 16u32) // 16.16 fixed-point sample rate
+    let sowt = make_box("sowt", entry_body)
+
+    let stsd_body: Vec<u8> = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8]
+    append_bytes(mut stsd_body, sowt)
+    let stsd = make_box("stsd", stsd_body)
+
+    // stts (all frames duration = 1)
+    let stts_body: Vec<u8> = []
+    push_u32_be(mut stts_body, 0u32)
+    push_u32_be(mut stts_body, 1u32)
+    push_u32_be(mut stts_body, frames)
+    push_u32_be(mut stts_body, 1u32)
+    let stts = make_box("stts", stts_body)
+
+    // stsc (1 chunk containing all frames)
+    let stsc_body: Vec<u8> = []
+    push_u32_be(mut stsc_body, 0u32)
+    push_u32_be(mut stsc_body, 1u32)
+    push_u32_be(mut stsc_body, 1u32)
+    push_u32_be(mut stsc_body, frames)
+    push_u32_be(mut stsc_body, 1u32)
+    let stsc = make_box("stsc", stsc_body)
+
+    // stsz (uniform sample size)
+    let stsz_body: Vec<u8> = []
+    push_u32_be(mut stsz_body, 0u32)
+    push_u32_be(mut stsz_body, sample_size)
+    push_u32_be(mut stsz_body, frames)
+    let stsz = make_box("stsz", stsz_body)
+
+    // stco (single chunk at mdat_offset)
+    let stco_body: Vec<u8> = []
+    push_u32_be(mut stco_body, 0u32)
+    push_u32_be(mut stco_body, 1u32)
+    push_u32_be(mut stco_body, mdat_offset)
+    let stco = make_box("stco", stco_body)
+
+    let stbl_body: Vec<u8> = []
+    append_bytes(mut stbl_body, stsd)
+    append_bytes(mut stbl_body, stts)
+    append_bytes(mut stbl_body, stsc)
+    append_bytes(mut stbl_body, stsz)
+    append_bytes(mut stbl_body, stco)
+    let stbl = make_box("stbl", stbl_body)
+
+    let minf_body: Vec<u8> = []
+    append_bytes(mut minf_body, smhd)
+    append_bytes(mut minf_body, dinf)
+    append_bytes(mut minf_body, stbl)
+    let minf = make_box("minf", minf_body)
+
+    let mdia_body: Vec<u8> = []
+    append_bytes(mut mdia_body, mdhd)
+    append_bytes(mut mdia_body, hdlr)
+    append_bytes(mut mdia_body, minf)
+    let mdia = make_box("mdia", mdia_body)
+
+    let trak_body: Vec<u8> = []
+    append_bytes(mut trak_body, tkhd)
+    append_bytes(mut trak_body, mdia)
+    let trak = make_box("trak", trak_body)
+
+    let moov_body: Vec<u8> = []
+    append_bytes(mut moov_body, mvhd)
+    append_bytes(mut moov_body, trak)
+    let moov = make_box("moov", moov_body)
+
+    let out: Vec<u8> = Vec.with_capacity(ftyp.len() + mdat.len() + moov.len())
+    append_bytes(mut out, ftyp)
+    append_bytes(mut out, mdat)
+    append_bytes(mut out, moov)
+    out
+}

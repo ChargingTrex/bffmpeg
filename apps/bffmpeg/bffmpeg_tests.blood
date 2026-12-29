@@ -1,0 +1,38 @@
+namespace bffmpeg
+
+priv fn run_cli(line: str) -> str needs { std.sys.Fs } {
+    let words = line.split(" ")
+    let outcome: Result<str, Failure> = try {
+        let job = parse_args(words)?
+        execute(job)?
+    }
+    match outcome {
+        .Ok(text) => text
+        .Err(err) => "error: ${err.message}"
+    }
+}
+
+test "tone, audio filters, wav-to-mp4 mux, and probe work end-to-end" {
+    provide { std.sys.MemFs } {
+        assert run_cli("tone --freq 440 --duration 0.5 --rate 16000 --channels 2 -o /a.wav").starts_with("wrote /a.wav")
+        let p = run_cli("probe /a.wav")
+        assert p.contains("rate: 16000 Hz")
+        assert p.contains("channels: 2")
+
+        assert run_cli("-i /a.wav -ss 0.1 -t 0.2 -ac 1 -ar 8000 -af volume=-3,normalize=-1,reverse -o /b.mp4").starts_with("wrote /b.mp4")
+        let mp = run_cli("probe /b.mp4")
+        assert mp.contains("handler=soun codec=sowt")
+        assert mp.contains("duration_ms: 200")
+    }
+}
+
+test "image transcode and -vf filters work end-to-end" {
+    provide { std.sys.MemFs } {
+        let f = media.Frame.solid(16u32, 8u32, 80u8, 120u8, 200u8, 255u8)?
+        let png = f.encode(.Png)?
+        std.sys.Fs.write_atomic("/in.png", png.view_of())?
+        assert run_cli("-i /in.png -vf scale=8x4,hflip,grayscale -o /out.bmp").starts_with("wrote /out.bmp")
+        let p = run_cli("probe /out.bmp")
+        assert p.contains("dimensions: 8x4")
+    }
+}

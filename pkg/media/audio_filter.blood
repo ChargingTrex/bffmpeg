@@ -1,0 +1,155 @@
+/// Pure-Blood audio filters (`-af`, `-ss`, `-t`, `-ar`, `-ac` equivalents).
+namespace media
+
+priv fn clamp_sample(s: f32) -> f32 {
+    if s > 1.0f32 { 1.0f32 } else if s < -1.0f32 { -1.0f32 } else { s }
+}
+
+/// Scales audio volume by `gain_db` decibels (e.g. `+3.0`, `-6.0`).
+pub fn filter_volume_db(buf: AudioBuffer, gain_db: f64) -> AudioBuffer {
+    let linear = std.f64.pow(10.0, gain_db / 20.0).to_f32()
+    let out: Vec<f32> = Vec.with_capacity(buf.samples.len())
+    for i in 0..buf.samples.len() {
+        out.push(clamp_sample(buf.samples[i] * linear))
+    }
+    AudioBuffer { sample_rate: buf.sample_rate, channels: buf.channels, samples: out }
+}
+
+/// Peak-normalizes audio to `target_peak_db` (typically `-1.0` or `0.0` dBFS).
+pub fn filter_normalize(buf: AudioBuffer, target_peak_db: f64) -> AudioBuffer {
+    let peak: f32 = 0.0f32
+    for i in 0..buf.samples.len() {
+        let a = if buf.samples[i] < 0.0f32 { -buf.samples[i] } else { buf.samples[i] }
+        if a > peak { peak = a }
+    }
+    if peak <= 0.000001f32 {
+        return AudioBuffer { sample_rate: buf.sample_rate, channels: buf.channels, samples: buf.samples.clone() }
+    }
+    let target = std.f64.pow(10.0, target_peak_db / 20.0).to_f32()
+    let scale = target / peak
+    let out: Vec<f32> = Vec.with_capacity(buf.samples.len())
+    for i in 0..buf.samples.len() {
+        out.push(clamp_sample(buf.samples[i] * scale))
+    }
+    AudioBuffer { sample_rate: buf.sample_rate, channels: buf.channels, samples: out }
+}
+
+/// Trims audio starting at `start_sec` for `duration_sec` (`None` keeps through end).
+pub fn filter_trim(buf: AudioBuffer, start_sec: f64, duration_sec: Option<f64>) -> AudioBuffer {
+    let total_frames = buf.frame_count()
+    let ch = buf.channels.to_u64()
+    let sr = buf.sample_rate.to_f64()
+    let start_frame = if start_sec <= 0.0 { 0 } else { (start_sec * sr).to_u64() }
+    if start_frame >= total_frames {
+        return AudioBuffer { sample_rate: buf.sample_rate, channels: buf.channels, samples: [] }
+    }
+    let end_frame = match duration_sec {
+        .Some(d) => {
+            let count = if d <= 0.0 { 0 } else { (d * sr).to_u64() }
+            let e = start_frame + count
+            if e > total_frames { total_frames } else { e }
+        }
+        .None => total_frames
+    }
+    let out: Vec<f32> = Vec.with_capacity((end_frame - start_frame) * ch)
+    for f in start_frame..end_frame {
+        for c in 0..ch {
+            out.push(buf.samples[f * ch + c])
+        }
+    }
+    AudioBuffer { sample_rate: buf.sample_rate, channels: buf.channels, samples: out }
+}
+
+/// Applies linear fade-in (`fade_in_sec`) and fade-out (`fade_out_sec`).
+pub fn filter_fade(buf: AudioBuffer, fade_in_sec: f64, fade_out_sec: f64) -> AudioBuffer {
+    let frames = buf.frame_count()
+    let ch = buf.channels.to_u64()
+    let sr = buf.sample_rate.to_f64()
+    let in_frames = if fade_in_sec > 0.0 { (fade_in_sec * sr).to_u64() } else { 0 }
+    let out_frames = if fade_out_sec > 0.0 { (fade_out_sec * sr).to_u64() } else { 0 }
+
+    let out: Vec<f32> = Vec.with_capacity(buf.samples.len())
+    for f in 0..frames {
+        let gain: f32 = 1.0f32
+        if in_frames > 0 && f < in_frames {
+            gain = gain * (f.to_f32() / in_frames.to_f32())
+        }
+        if out_frames > 0 && f + out_frames >= frames {
+            let rem = frames - f
+            gain = gain * (rem.to_f32() / out_frames.to_f32())
+        }
+        for c in 0..ch {
+            out.push(buf.samples[f * ch + c] * gain)
+        }
+    }
+    AudioBuffer { sample_rate: buf.sample_rate, channels: buf.channels, samples: out }
+}
+
+/// Reverses audio frame order.
+pub fn filter_reverse(buf: AudioBuffer) -> AudioBuffer {
+    let frames = buf.frame_count()
+    let ch = buf.channels.to_u64()
+    let out: Vec<f32> = Vec.with_capacity(buf.samples.len())
+    for i in 0..frames {
+        let src = frames - 1 - i
+        for c in 0..ch {
+            out.push(buf.samples[src * ch + c])
+        }
+    }
+    AudioBuffer { sample_rate: buf.sample_rate, channels: buf.channels, samples: out }
+}
+
+/// Converts channel count (downmix to mono or upmix mono to stereo).
+pub fn filter_channels(buf: AudioBuffer, target_channels: u16) -> AudioBuffer fails { Error } {
+    if target_channels != 1u16 && target_channels != 2u16 {
+        fail .Unsupported { feature: "target channel count $target_channels (supported: 1 or 2)" }
+    }
+    if buf.channels == target_channels {
+        return AudioBuffer { sample_rate: buf.sample_rate, channels: buf.channels, samples: buf.samples.clone() }
+    }
+    let frames = buf.frame_count()
+    let src_ch = buf.channels.to_u64()
+    let out: Vec<f32> = Vec.with_capacity(frames * target_channels.to_u64())
+    if target_channels == 1u16 {
+        for f in 0..frames {
+            let sum: f32 = 0.0f32
+            for c in 0..src_ch { sum += buf.samples[f * src_ch + c] }
+            out.push(sum / src_ch.to_f32())
+        }
+    } else {
+        for f in 0..frames {
+            let v = buf.samples[f * src_ch]
+            out.push(v)
+            out.push(v)
+        }
+    }
+    AudioBuffer { sample_rate: buf.sample_rate, channels: target_channels, samples: out }
+}
+
+/// Resamples audio to `new_rate` Hz using linear interpolation.
+pub fn filter_resample(buf: AudioBuffer, new_rate: u32) -> AudioBuffer fails { Error } {
+    if new_rate == 0u32 || new_rate > 384_000u32 {
+        fail .BadValue { name: "sample_rate", reason: "must be 1..384000" }
+    }
+    if new_rate == buf.sample_rate || buf.frame_count() == 0 {
+        return AudioBuffer { sample_rate: new_rate, channels: buf.channels, samples: buf.samples.clone() }
+    }
+    let src_frames = buf.frame_count()
+    let ch = buf.channels.to_u64()
+    let ratio = buf.sample_rate.to_f64() / new_rate.to_f64()
+    let dst_frames = ((src_frames.to_f64() * new_rate.to_f64()) / buf.sample_rate.to_f64()).to_u64()
+    let out: Vec<f32> = Vec.with_capacity(dst_frames * ch)
+
+    for df in 0..dst_frames {
+        let pos = df.to_f64() * ratio
+        let i0 = pos.to_u64()
+        let i1 = if i0 + 1 < src_frames { i0 + 1 } else { src_frames - 1 }
+        let frac = (pos - i0.to_f64()).to_f32()
+        for c in 0..ch {
+            let s0 = buf.samples[i0 * ch + c]
+            let s1 = buf.samples[i1 * ch + c]
+            out.push(s0 + (s1 - s0) * frac)
+        }
+    }
+    AudioBuffer { sample_rate: new_rate, channels: buf.channels, samples: out }
+}

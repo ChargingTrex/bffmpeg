@@ -1,0 +1,336 @@
+/// `bffmpeg`: pure-Blood FFmpeg-style CLI for probing, transcoding, and filtering audio & images.
+namespace bffmpeg
+
+priv const MAX_FILE_BYTES: u64 = 1_000_000_000
+
+priv const HELP: str = r#"bffmpeg — pure-Blood media toolkit (zero FFI).
+
+Commands:
+  bffmpeg probe FILE
+  bffmpeg tone [--freq HZ] [--duration SEC] [--rate HZ] [--channels N] -o OUT.wav
+  bffmpeg -i IN [OPTIONS] -o OUT
+
+Transcode / Filter Options:
+  -i PATH           input file (.wav, .mp4/.mov, .png/.jpg/.webp/.bmp/.tif/.gif/.qoi/.ppm)
+  -o PATH           output file (.wav, .mp4/.mov, .png/.jpg/.webp/.bmp/.tif)
+  -ss SEC           start offset in seconds (audio)
+  -t SEC            duration in seconds (audio)
+  -ar HZ            output audio sample rate (e.g. 44100, 16000)
+  -ac N             output audio channels (1 or 2)
+  -af FILTERS       comma-separated audio filters:
+                      volume=DB, normalize=DB, fade=IN:OUT, reverse
+  -vf FILTERS       comma-separated video/image filters:
+                      scale=WxH, crop=W:H:X:Y, hflip, vflip, rotate90, grayscale, invert
+  -q N              JPEG quality 1..100 (default 90)
+  -h, --help        show this help
+"#
+
+pub struct Failure { pub message: str }
+
+priv struct Job {
+    priv command: str = "transcode"
+    priv input: Option<str> = .None
+    priv output: Option<str> = .None
+    priv probe_path: Option<str> = .None
+    priv ss: f64 = 0.0
+    priv duration: Option<f64> = .None
+    priv ar: Option<u32> = .None
+    priv ac: Option<u16> = .None
+    priv af: Option<str> = .None
+    priv vf: Option<str> = .None
+    priv quality: u32 = 90u32
+    priv freq: f64 = 440.0
+    priv tone_dur: f64 = 1.0
+    priv tone_rate: u32 = 44100u32
+    priv tone_ch: u16 = 1u16
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    let args = std.os.args()
+    let outcome: Result<str, Failure> = try {
+        let job = parse_args(args)?
+        execute(job)?
+    }
+    match outcome {
+        .Ok(text) => {
+            if text.len() > 0 {
+                std.sys.Stdio.write_out(text) catch {
+                    err => {
+                        std.sys.Stdio.eprintln("bffmpeg: write failed ($err)")
+                        return 1u8
+                    }
+                }
+            }
+            0u8
+        }
+        .Err(err) => {
+            std.sys.Stdio.eprintln("bffmpeg: ${err.message}")
+            1u8
+        }
+    }
+}
+
+priv fn ext_lower(path: str) -> str {
+    std.text.ascii_lower_str(std.path.extension(path) ?? "")
+}
+
+priv fn parse_f64_or_fail(name: str, text: str) -> f64 fails { Failure } {
+    std.num.parse_f64(text) catch {
+        std.Malformed { .. } => fail Failure { message: "$name must be a number, not \"$text\"" }
+    }
+}
+
+priv fn parse_u32_or_fail(name: str, text: str) -> u32 fails { Failure } {
+    let v = std.num.parse_u64(text) catch {
+        std.Malformed { .. } => fail Failure { message: "$name must be an integer, not \"$text\"" }
+        std.Overflow { .. } => fail Failure { message: "$name is out of range: \"$text\"" }
+    }
+    if v > 4_294_967_295 {
+        fail Failure { message: "$name is out of range: \"$text\"" }
+    }
+    v.to_u32()
+}
+
+priv fn parse_args(args: Vec<str>) -> Job fails { Failure } {
+    let job = Job {}
+    if args.len() == 0 {
+        job.command = "help"
+        return job
+    }
+    let i: u64 = 0
+    if args[0] == "help" || args[0] == "-h" || args[0] == "--help" {
+        job.command = "help"
+        return job
+    }
+    if args[0] == "probe" {
+        if args.len() < 2 { fail Failure { message: "usage: bffmpeg probe FILE" } }
+        job.command = "probe"
+        job.probe_path = .Some(args[1].clone())
+        return job
+    }
+    if args[0] == "tone" {
+        job.command = "tone"
+        i = 1
+    }
+
+    while i < args.len() {
+        let a = args[i]
+        i += 1
+        match a {
+            "-h" | "--help" => { job.command = "help"; return job }
+            "-i" | "-o" | "-ss" | "-t" | "-ar" | "-ac" | "-af" | "-vf" | "-q"
+            | "--freq" | "--duration" | "--rate" | "--channels" => {
+                if i >= args.len() { fail Failure { message: "$a requires a value" } }
+                let val = args[i].clone()
+                i += 1
+                match a {
+                    "-i" => job.input = .Some(val)
+                    "-o" => job.output = .Some(val)
+                    "-ss" => job.ss = parse_f64_or_fail("-ss", val)?
+                    "-t" => job.duration = .Some(parse_f64_or_fail("-t", val)?)
+                    "-ar" => job.ar = .Some(parse_u32_or_fail("-ar", val)?)
+                    "-ac" => job.ac = .Some(parse_u32_or_fail("-ac", val)?.to_u16())
+                    "-af" => job.af = .Some(val)
+                    "-vf" => job.vf = .Some(val)
+                    "-q" => job.quality = parse_u32_or_fail("-q", val)?
+                    "--freq" => job.freq = parse_f64_or_fail("--freq", val)?
+                    "--duration" => job.tone_dur = parse_f64_or_fail("--duration", val)?
+                    "--rate" => job.tone_rate = parse_u32_or_fail("--rate", val)?
+                    _ => job.tone_ch = parse_u32_or_fail("--channels", val)?.to_u16()
+                }
+            }
+            _ => {
+                if job.output is .None && !a.starts_with("-") {
+                    job.output = .Some(a.clone())
+                } else {
+                    fail Failure { message: "unknown argument $a; see bffmpeg --help" }
+                }
+            }
+        }
+    }
+    job
+}
+
+priv fn read_file(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { Failure } {
+    std.sys.Fs.read_regular_bounded(path, MAX_FILE_BYTES) catch {
+        e => fail Failure { message: "$path: could not read ($e)" }
+    }
+}
+
+priv fn write_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { Failure } {
+    std.sys.Fs.write_atomic(path, bytes) catch {
+        e => fail Failure { message: "$path: could not write ($e)" }
+    }
+}
+
+priv fn probe_file(path: str) -> str needs { std.sys.Fs } fails { Failure } {
+    let bytes = read_file(path)?
+    let ext = ext_lower(path)
+    if ext == "wav" {
+        let info = media.probe_wav(bytes.view_of()) catch {
+            e => fail Failure { message: "$path: ${e.message()}" }
+        }
+        return "format: WAV (PCM)\nrate: ${info.sample_rate} Hz\nchannels: ${info.channels}\nbits: ${info.bits_per_sample}\nframes: ${info.frame_count}\nduration_ms: ${info.duration_ms}\n"
+    }
+    if ext == "mp4" || ext == "mov" || ext == "m4a" {
+        let info = media.probe_mp4(bytes.view_of()) catch {
+            e => fail Failure { message: "$path: ${e.message()}" }
+        }
+        let out = std.bytes.Bytes.new()
+        out.push_str("format: ISO BMFF (${info.major_brand})\ntimescale: ${info.timescale}\nduration_ms: ${info.duration_ms}\ntracks: ${info.tracks.len()}\n")
+        for idx in 0..info.tracks.len() {
+            let t = info.tracks[idx]
+            out.push_str("  track $idx: handler=${t.handler} codec=${t.codec} samples=${t.sample_count}\n")
+        }
+        return out.to_str() ?? ""
+    }
+    let f = media.Frame.decode(bytes.view_of()) catch {
+        e => fail Failure { message: "$path: ${e.message()}" }
+    }
+    "format: image ($ext)\ndimensions: ${f.width}x${f.height}\npixels: ${f.width.to_u64() * f.height.to_u64()}\n"
+}
+
+priv fn apply_af(buf: media.AudioBuffer, chain: str) -> media.AudioBuffer fails { Failure } {
+    let cur = media.AudioBuffer {
+        sample_rate: buf.sample_rate
+        channels: buf.channels
+        samples: buf.samples.clone()
+    }
+    for raw in chain.split(",") {
+        let item = raw.trim()
+        if item.len() == 0 { continue }
+        if item == "reverse" {
+            cur = media.filter_reverse(cur)
+        } else if item.starts_with("volume=") {
+            let db = parse_f64_or_fail("volume", item[7..].clone())?
+            cur = media.filter_volume_db(cur, db)
+        } else if item.starts_with("normalize=") {
+            let db = parse_f64_or_fail("normalize", item[10..].clone())?
+            cur = media.filter_normalize(cur, db)
+        } else if item.starts_with("fade=") {
+            let spec = item[5..].clone()
+            let parts = spec.split(":")
+            let fin = parse_f64_or_fail("fade_in", parts[0])?
+            let fout = if parts.len() > 1 { parse_f64_or_fail("fade_out", parts[1])? } else { 0.0 }
+            cur = media.filter_fade(cur, fin, fout)
+        } else {
+            fail Failure { message: "unknown audio filter \"$item\"" }
+        }
+    }
+    cur
+}
+
+priv fn apply_vf(frame: media.Frame, chain: str) -> media.Frame fails { Failure } {
+    let cur = media.Frame {
+        width: frame.width
+        height: frame.height
+        pixels: frame.pixels.clone()
+    }
+    for raw in chain.split(",") {
+        let item = raw.trim()
+        if item.len() == 0 { continue }
+        if item == "hflip" {
+            cur = media.vf_hflip(cur)
+        } else if item == "vflip" {
+            cur = media.vf_vflip(cur)
+        } else if item == "rotate90" {
+            cur = media.vf_rotate90(cur)
+        } else if item == "grayscale" {
+            cur = media.vf_grayscale(cur)
+        } else if item == "invert" {
+            cur = media.vf_invert(cur)
+        } else if item.starts_with("scale=") {
+            let spec = item[6..].clone()
+            let parts = spec.split("x")
+            if parts.len() != 2 { fail Failure { message: "scale expects WxH, got \"$spec\"" } }
+            let w = parse_u32_or_fail("scale width", parts[0])?
+            let h = parse_u32_or_fail("scale height", parts[1])?
+            cur = media.vf_scale(cur, w, h) catch { e => fail Failure { message: e.message() } }
+        } else if item.starts_with("crop=") {
+            let spec = item[5..].clone()
+            let parts = spec.split(":")
+            if parts.len() != 4 { fail Failure { message: "crop expects W:H:X:Y, got \"$spec\"" } }
+            let w = parse_u32_or_fail("crop w", parts[0])?
+            let h = parse_u32_or_fail("crop h", parts[1])?
+            let x = parse_u32_or_fail("crop x", parts[2])?
+            let y = parse_u32_or_fail("crop y", parts[3])?
+            cur = media.vf_crop(cur, x, y, w, h) catch { e => fail Failure { message: e.message() } }
+        } else {
+            fail Failure { message: "unknown video filter \"$item\"" }
+        }
+    }
+    cur
+}
+
+priv fn execute(job: Job) -> str needs { std.sys.Fs } fails { Failure } {
+    if job.command == "help" { return HELP.clone() }
+    if job.command == "probe" {
+        let .Some(p) = job.probe_path else { fail Failure { message: "probe requires a file path" } }
+        return probe_file(p)?
+    }
+    if job.command == "tone" {
+        let .Some(out_path) = job.output else { fail Failure { message: "tone requires -o OUT.wav" } }
+        let buf = media.AudioBuffer.sine(job.freq, job.tone_dur, job.tone_rate, job.tone_ch) catch {
+            e => fail Failure { message: e.message() }
+        }
+        let encoded = if ext_lower(out_path) == "mp4" || ext_lower(out_path) == "mov" {
+            media.mux_mp4_pcm(buf)
+        } else {
+            media.encode_wav_pcm16(buf)
+        }
+        write_file(out_path, encoded.view_of())?
+        return "wrote $out_path (${encoded.len()} bytes)\n"
+    }
+
+    let .Some(in_path) = job.input else { fail Failure { message: "missing -i INPUT; see bffmpeg --help" } }
+    let .Some(out_path) = job.output else { fail Failure { message: "missing -o OUTPUT; see bffmpeg --help" } }
+
+    let in_ext = ext_lower(in_path)
+    let out_ext = ext_lower(out_path)
+    let bytes = read_file(in_path)?
+
+    if in_ext == "wav" {
+        let buf = media.decode_wav(bytes.view_of()) catch { e => fail Failure { message: e.message() } }
+        if job.ss > 0.0 || job.duration is .Some(_) {
+            buf = media.filter_trim(buf, job.ss, job.duration)
+        }
+        match job.ac {
+            .Some(ch) => { buf = media.filter_channels(buf, ch) catch { e => fail Failure { message: e.message() } } }
+            .None => {}
+        }
+        match job.ar {
+            .Some(rate) => { buf = media.filter_resample(buf, rate) catch { e => fail Failure { message: e.message() } } }
+            .None => {}
+        }
+        match job.af {
+            .Some(chain) => { buf = apply_af(buf, chain)? }
+            .None => {}
+        }
+        let encoded = if out_ext == "mp4" || out_ext == "mov" {
+            media.mux_mp4_pcm(buf)
+        } else if out_ext == "wav" {
+            media.encode_wav_pcm16(buf)
+        } else {
+            fail Failure { message: "unsupported audio output extension .$out_ext (expected .wav, .mp4, or .mov)" }
+        }
+        write_file(out_path, encoded.view_of())?
+        return "wrote $out_path (${encoded.len()} bytes)\n"
+    }
+
+    let frame = media.Frame.decode(bytes.view_of()) catch { e => fail Failure { message: e.message() } }
+    match job.vf {
+        .Some(chain) => { frame = apply_vf(frame, chain)? }
+        .None => {}
+    }
+    let fmt: media.ImageFormat = match out_ext {
+        "png" => .Png
+        "jpg" | "jpeg" => .Jpeg(job.quality)
+        "webp" => .Webp
+        "bmp" => .Bmp
+        "tif" | "tiff" => .Tiff
+        _ => fail Failure { message: "unsupported image output extension .$out_ext" }
+    }
+    let encoded = frame.encode(fmt) catch { e => fail Failure { message: e.message() } }
+    write_file(out_path, encoded.view_of())?
+    "wrote $out_path (${encoded.len()} bytes)\n"
+}
