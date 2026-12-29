@@ -23,6 +23,14 @@ blood lint
 blood build
 ```
 
+### Install as a Blood package
+
+Blood's `blood pkg` installs third-party packages directly from Git tags (there is no central PyPI/crates.io server):
+
+```sh
+blood pkg add --name=media https://github.com/ChargingTrex/bffmpeg --tag=v0.1.0
+```
+
 ## CLI Usage
 
 ```sh
