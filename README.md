@@ -1,5 +1,7 @@
 # bffmpeg
 
+[![BloodPkg](https://bloodpkg.org/badge/chargingtrex/bffmpeg.svg)](https://bloodpkg.org/pkg/chargingtrex/bffmpeg/)
+
 A pure-Blood, zero-FFI FFmpeg-style media toolkit and CLI for probing, synthesizing, transcoding, and filtering audio and images.
 
 ## Workspace Layout
